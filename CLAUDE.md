@@ -203,13 +203,49 @@ major (ambos 0.x ou ambos 1.x). A API `/api/v1` (0.x) e `/api/v2` (1.x) são inc
 
 ## 9. Agentes LangGraph — orchestrator.py
 
+### Grafo com roteamento dinâmico e execução paralela
+
 ```
-researcher_node → analyzer_node → reviewer_node → END
+orchestrator_node  (LLM decide quais especialistas invocar)
+       │
+       │  route_to_specialists() → list[Send]  (Send API — paralelo)
+       ├──► contract_agent   (RAG filtrado: where={"tipo": "contrato"})
+       └──► judicial_agent   (RAG filtrado: where={"tipo": "processo"})
+                    └──────────────────┘
+                           ↓  (fan-in — aguarda ambos)
+                     report_agent  →  CreditAnalysis  →  END
 ```
 
-`AgentState` (TypedDict em `researcher.py`): `query`, `chunks`, `analysis`, `result`, `error`.
-Cada nó recebe o estado completo e devolve apenas o diff. `run_analysis(query, filters={})` é
-a função pública — compila o grafo e chama `ainvoke`.
+**Arquivos dos agentes:**
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `researcher.py` | Define `AgentState` (TypedDict) |
+| `analyzer.py` | Helper `analyze_with_context(query, chunks, system_prompt)` — compartilhado |
+| `contract_agent.py` | RAG filtrado por `tipo=contrato` + análise contratual |
+| `judicial_agent.py` | RAG filtrado por `tipo=processo` + análise judicial |
+| `report_agent.py` | Consolida as duas análises em `CreditAnalysis` via structured output |
+| `orchestrator.py` | `build_graph()`, `orchestrator_node`, `route_to_specialists`, `run_analysis()` |
+
+**`AgentState`** (TypedDict em `researcher.py`):
+```python
+query, agents_to_invoke,
+contract_chunks, contract_analysis,
+judicial_chunks, judicial_analysis,
+result, error
+```
+
+**Roteamento LLM (`_parse_agents`):** função pura que interpreta o JSON retornado pelo
+orchestrator e valida os agentes. Fallback para `["contract", "judicial"]` em caso de JSON
+inválido ou lista vazia. Testável sem LLM.
+
+**`route_to_specialists`:** função pura que lê `agents_to_invoke` e retorna `list[Send]`
+para despacho paralelo. Fallback para ambos se lista vazia.
+
+**Execução paralela:** `Send` de `langgraph.types` despacha `contract_agent` e
+`judicial_agent` em paralelo. O LangGraph aguarda os dois antes de avançar ao `report_agent`.
+
+`run_analysis(query, filters={})` é a função pública — compila o grafo e chama `ainvoke`.
 
 ---
 
