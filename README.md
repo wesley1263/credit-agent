@@ -9,32 +9,36 @@ Projeto demo para entrevista técnica demonstrando arquitetura agêntica end-to-
 POST /api/v1/analyze
         │
         ▼
-  Orchestrator (LangGraph StateGraph)
+  Orchestrator Node  ← LLM decide quais especialistas invocar
         │
-        ├──► Researcher Node  → query ChromaDB (RAG) → DocumentChunks
+        │  Send API (paralelo)
+        ├──► ContractAgent  → RAG filtrado (tipo=contrato) → análise contratual
         │
-        ├──► Analyzer Node   → LLM + chunks → análise em texto
-        │
-        └──► Reviewer Node   → LLM + schema → CreditAnalysis (Pydantic)
-                                                      │
-                                          ┌───────────┴───────────┐
-                                          ▼                       ▼
-                               GET /api/v1/analyze/{run_id}   SQLite (creditagent.db)
-                                                                   │
-                                                                   ▼
-                                                      GET /api/v1/analyses (dashboard)
+        └──► JudicialAgent  → RAG filtrado (tipo=processo) → análise judicial
+                    │
+                    └──────────────── fan-in (aguarda ambos) ──────────────────┐
+                                                                               ▼
+                                                                        ReportAgent
+                                                                     (consolida + Pydantic)
+                                                                               │
+                                                              ┌────────────────┴────────────────┐
+                                                              ▼                                 ▼
+                                                 GET /api/v1/analyze/{run_id}        SQLite (creditagent.db)
+                                                                                               │
+                                                                                               ▼
+                                                                                  GET /api/v1/analyses
 ```
 
 ## Stack
 
 | Tecnologia | Justificativa |
 |---|---|
-| **LangGraph** | Orquestração do grafo de agentes com estado tipado; mais legível que chains imperativas |
-| **ChromaDB** | Vector store local via Docker, zero configuração adicional |
+| **LangGraph** | Orquestração com estado tipado, roteamento dinâmico via LLM e execução paralela com Send API |
+| **ChromaDB** | Vector store local via Docker com suporte a filtros de metadata por tipo de documento |
 | **SQLite + aiosqlite** | Persistência leve e assíncrona do histórico de análises, sem dependência externa |
 | **pydantic-settings** | Settings type-safe com validação automática de variáveis de ambiente |
 | **structlog** | Logging estruturado em JSON, essencial para observabilidade |
-| **LangSmith** | Tracing automático do grafo sem instrumentação manual |
+| **LangSmith** | Tracing automático do grafo — mostra os agentes paralelos e o fan-in visualmente |
 | **Poetry** | Gerenciamento de dependências com lock determinístico |
 
 ## Como rodar
@@ -184,9 +188,23 @@ de cada nó, tokens consumidos e o estado completo do grafo em cada etapa.
 
 ## Decisões técnicas
 
-**LangGraph vs chains imperativas:** O StateGraph força a separação de responsabilidades —
-cada nó recebe e retorna apenas um diff do estado, tornando o fluxo auditável e o estado
-do sistema rastreável pelo LangSmith. Chains imperativas dificultariam isso.
+**Roteamento dinâmico via LLM:** O `orchestrator_node` chama o LLM para decidir quais
+especialistas invocar com base na query — contratos, processos judiciais ou ambos. Isso
+evita processamento desnecessário e demonstra tomada de decisão autônoma do agente.
+
+**Execução paralela com Send API:** `ContractAgent` e `JudicialAgent` rodam em paralelo via
+`Send` do LangGraph, reduzindo latência pela metade quando ambos são necessários. O
+`ReportAgent` só executa após o fan-in (ambos concluídos). O LangSmith exibe isso como dois
+nós simultâneos no trace — visualmente marcante para demonstração.
+
+**RAG filtrado por tipo de documento:** Cada agente especialista filtra o ChromaDB com
+`where={"tipo": "contrato"}` ou `where={"tipo": "processo"}`, evitando ruído cruzado entre
+os tipos de documento e melhorando a precisão das análises especializadas.
+
+**LangGraph vs chains imperativas:** O StateGraph força separação de responsabilidades —
+cada nó recebe e retorna apenas um diff do estado, tornando o fluxo auditável e rastreável
+pelo LangSmith. Chains imperativas tornariam o paralelismo e o roteamento condicional
+significativamente mais complexos.
 
 **Chunking estrutural vs tamanho fixo:** Documentos jurídicos têm delimitadores semânticos
 naturais (`Art.`, `Cláusula`, `§`). Respeitar esses separadores evita que um chunk corte no
@@ -198,9 +216,4 @@ permite ao cliente exibir progresso.
 
 **SQLite para persistência:** Mantém o in-memory dict para polling rápido durante a execução
 e persiste no SQLite a cada transição de status. Sem ORM, sem migrations — `aiosqlite` direto
-com `INSERT OR REPLACE`. Leve o suficiente para demo, substituível por PostgreSQL sem mudar
-a interface pública (`fetch_run`, `fetch_all_runs`, `upsert_run`).
-
-**Structured output via prompt:** O `reviewer_node` injeta o JSON Schema do `CreditAnalysis`
-diretamente no prompt em vez de usar function calling, mantendo compatibilidade com qualquer
-modelo e tornando o contrato explícito no trace do LangSmith.
+com `INSERT OR REPLACE`. Substituível por PostgreSQL sem mudar a interface pública.

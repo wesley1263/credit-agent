@@ -67,16 +67,24 @@ def index_document(pdf_path: str, metadata: dict = {}) -> int:
     return len(chunks)
 
 
-def query_documents(query_text: str, n_results: int = 4) -> list[DocumentChunk]:
+def query_documents(
+    query_text: str,
+    n_results: int = 4,
+    where: dict | None = None,
+) -> list[DocumentChunk]:
     embeddings_model = _get_embeddings()
     query_embedding = embeddings_model.embed_query(query_text)
 
     collection = get_chroma_collection()
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=n_results,
-        include=["documents", "metadatas", "distances"],
-    )
+    query_kwargs: dict = {
+        "query_embeddings": [query_embedding],
+        "n_results": n_results,
+        "include": ["documents", "metadatas", "distances"],
+    }
+    if where:
+        query_kwargs["where"] = where
+
+    results = collection.query(**query_kwargs)
 
     chunks = []
     for text, meta, distance in zip(
